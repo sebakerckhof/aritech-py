@@ -134,6 +134,13 @@ MODEL_ZONES = {
 NAMES_START_OFFSET = 6  # Offset where names begin in getName responses
 NAME_LENGTH = 16  # Each name is 16 bytes, null-padded
 NAMES_PER_PAGE = 16  # Panel returns 16 names per request
+# Highest entity number scanned when names are paged without a known count.
+# ATS4500 output numbers go up to 1256 (expander outputs use high, sparse ranges).
+OUTPUT_SCAN_LIMIT = 1280
+DEFAULT_SCAN_LIMIT = 256  # triggers, doors, filters
+# Max items per batch status request. Large panels truncate batch responses
+# (an ATS4500 returned only 27 of 64 area states, ~500 bytes).
+BATCH_CHUNK_SIZE = 16
 
 # Response parsing constants for extended format (x700 panels and x500 panels with protocol 4.4+)
 EXTENDED_NAME_LENGTH = 30  # Extended format uses 30-byte names
@@ -1391,6 +1398,7 @@ class AritechClient:
         *,
         max_count: int | None = None,
         valid_numbers: list[int] | None = None,
+        scan_limit: int = DEFAULT_SCAN_LIMIT,
     ) -> list[NamedItem]:
         """
         Generic helper for fetching entity names from the panel.
@@ -1403,6 +1411,8 @@ class AritechClient:
             entity_name: Entity type name for logging (e.g., 'Area')
             max_count: Maximum entity count (stops pagination)
             valid_numbers: Only include these entity numbers
+            scan_limit: Highest entity number scanned when neither
+                max_count nor valid_numbers is given
 
         Returns:
             List of NamedItem objects
@@ -1448,12 +1458,23 @@ class AritechClient:
             # Request pages up to max_count
             pages_to_request = list(range(1, max_count + 1, names_per_page))
         else:
-            # Request pages until empty (output/trigger style)
-            pages_to_request = list(range(1, 257, names_per_page))
+            # Scan all pages up to scan_limit (output/trigger style). Numbering can
+            # have gaps, so empty pages are skipped rather than ending the scan.
+            pages_to_request = list(range(1, scan_limit + 1, names_per_page))
 
         for start_index in pages_to_request:
             payload = construct_message(actual_msg_name, {"index": start_index})
-            response = await self._call_encrypted(payload, self._session_key)
+            try:
+                response = await self._call_encrypted(payload, self._session_key)
+            except AritechError as err:
+                if not self._is_panel_error(err):
+                    raise
+                logger.debug(
+                    f"Panel rejected {entity_name} page at {start_index}: {err}"
+                )
+                if not max_count and not valid_numbers:
+                    break  # Page beyond the panel's last entity
+                continue
 
             if not response:
                 logger.debug(f"No response for {entity_name} page at {start_index}")
@@ -1488,12 +1509,11 @@ class AritechClient:
                             results.append(NamedItem(number=entity_num, name=name))
                             found_any = True
 
-                # Stop pagination if no entities found and not using valid_numbers/max_count
+                # Empty page: keep scanning, numbering may continue further up
                 if not found_any and not valid_numbers and not max_count:
                     logger.debug(
-                        f"No {entity_name}s found at index {start_index}, stopping"
+                        f"No {entity_name}s found at index {start_index}, skipping"
                     )
-                    break
             else:
                 logger.debug(f"Unexpected response format for {entity_name} page")
                 if not max_count and not valid_numbers:
@@ -1658,7 +1678,10 @@ class AritechClient:
                 continue
 
             msg_bytes = response[1:]
-            object_id = msg_bytes[3] if len(msg_bytes) > 3 else entity_num
+            # objectId is 16-bit big-endian (bytes 2-3)
+            object_id = (
+                (msg_bytes[2] << 8) | msg_bytes[3] if len(msg_bytes) > 3 else entity_num
+            )
             state = state_class.from_bytes(msg_bytes)
             results.append(
                 StateResult(
@@ -1676,29 +1699,45 @@ class AritechClient:
     async def _get_entity_states_with_fallback(
         self, entity_type: str, entity_numbers: list[int]
     ) -> list[StateResult]:
-        """Prefer batch; fall back to individual when not supported / on errors."""
+        """Batch in chunks; query individually whatever is still missing.
+
+        Large panels (e.g. ATS4500 with 64 areas) truncate batch responses that
+        are too big, so the request is split in chunks of BATCH_CHUNK_SIZE and
+        any entity missing from the batch responses is queried individually.
+        """
         if not entity_numbers:
             return []
 
         if not self._supports_batch_status_requests():
             return await self._get_entity_states_individual(entity_type, entity_numbers)
 
-        try:
-            results = await self._get_entity_states_batch(entity_type, entity_numbers)
-            if results:
-                return results
+        results: list[StateResult] = []
+        for i in range(0, len(entity_numbers), BATCH_CHUNK_SIZE):
+            chunk = entity_numbers[i : i + BATCH_CHUNK_SIZE]
+            try:
+                results.extend(
+                    await self._get_entity_states_batch(entity_type, chunk)
+                )
+            except AritechError as err:
+                if not self._is_panel_error(err):
+                    raise
+                logger.debug(
+                    f"Batch {entity_type.lower()} status request rejected "
+                    f"for {chunk[0]}-{chunk[-1]}: {err}"
+                )
+
+        received = {r.number for r in results}
+        missing = [n for n in entity_numbers if n not in received]
+        if missing:
             logger.debug(
-                f"Falling back to individual {entity_type.lower()} status queries"
+                f"{len(missing)} {entity_type.lower()} states missing from batch "
+                f"responses, querying individually: {missing}"
             )
-        except AritechError as err:
-            if not self._is_panel_error(err):
-                raise
-            logger.debug(
-                f"Batch {entity_type.lower()} status request rejected, "
-                f"falling back to individual queries: {err}"
+            results.extend(
+                await self._get_entity_states_individual(entity_type, missing)
             )
 
-        return await self._get_entity_states_individual(entity_type, entity_numbers)
+        return results
 
     # ========================================================================
     # Area operations
@@ -2117,7 +2156,9 @@ class AritechClient:
 
     async def get_output_names(self) -> list[NamedItem]:
         """Get output names from the panel."""
-        return await self._get_names("getOutputNames", "outputNames", "Output")
+        return await self._get_names(
+            "getOutputNames", "outputNames", "Output", scan_limit=OUTPUT_SCAN_LIMIT
+        )
 
     async def get_output_states(
         self, output_numbers: list[int] | None = None
@@ -2310,13 +2351,14 @@ class AritechClient:
         if not response or len(response) < 4:
             return []
 
-        # Parse bitmask response - doors are in bytes starting at offset 2
+        # Parse bitmask response - skip a0 1b 0b (header + msgId + typeId),
+        # like validAreas. Byte 2 is the type byte, not part of the bitmap.
         valid_doors: list[int] = []
-        for byte_idx in range(2, len(response)):
+        for byte_idx in range(3, len(response)):
             byte_val = response[byte_idx]
             for bit in range(8):
                 if byte_val & (1 << bit):
-                    door_num = (byte_idx - 2) * 8 + bit + 1
+                    door_num = (byte_idx - 3) * 8 + bit + 1
                     valid_doors.append(door_num)
 
         logger.debug(f"Found {len(valid_doors)} valid doors: {valid_doors}")

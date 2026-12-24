@@ -456,7 +456,9 @@ for name, msg_id, msg_id_bytes, payload_len in [
         properties={
             "typeId": [{"byte": 3}],
             "sessionId": [{"byte": 4}],
-            "objectId": [{"byte": 7}],
+            # 16-bit big-endian objectId, like door commands (low byte 7, high byte 6).
+            # With a single byte, zone 530 was sent as zone 18 (530 - 512).
+            "objectId": [{"byte": 7}, {"byte": 6}],
         },
     )
 
@@ -573,7 +575,8 @@ for name, msg_id, msg_id_bytes in [
         payload_length=6,
         properties={
             "typeId": [{"byte": 3}],
-            "objectId": [{"byte": 5}],
+            # 16-bit big-endian objectId (low byte at 5, high byte at 4)
+            "objectId": [{"byte": 5}, {"byte": 4}],
         },
     )
 
@@ -624,7 +627,8 @@ for name, type_byte in [
         payload_length=6,
         properties={
             "typeId": [{"byte": 3}],
-            "index": [{"byte": 5}],
+            # 16-bit big-endian index (low byte at 5, high byte at 4)
+            "index": [{"byte": 5}, {"byte": 4}],
         },
     )
 
@@ -638,7 +642,8 @@ _register(
     payload_length=6,
     properties={
         "typeId": [{"byte": 3}],
-        "index": [{"byte": 5}],
+        # 16-bit big-endian index (low byte at 5, high byte at 4)
+        "index": [{"byte": 5}, {"byte": 4}],
     },
 )
 
@@ -650,7 +655,8 @@ _register(
     payload_length=6,
     properties={
         "typeId": [{"byte": 3}],
-        "index": [{"byte": 5}],
+        # 16-bit big-endian index (low byte at 5, high byte at 4)
+        "index": [{"byte": 5}, {"byte": 4}],
     },
 )
 

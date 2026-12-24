@@ -448,7 +448,7 @@ def split_batch_response(
         template = MESSAGE_TEMPLATES.get(expected_template)
         if template and response[0] == HEADER_RESPONSE:
             msg_bytes = response[1:]
-            object_id = msg_bytes[3] if len(msg_bytes) > 3 else 0
+            object_id = (msg_bytes[2] << 8) | msg_bytes[3] if len(msg_bytes) > 3 else 0
             return [
                 {"template": expected_template, "bytes": msg_bytes, "objectId": object_id}
             ]
@@ -466,8 +466,8 @@ def split_batch_response(
     while offset + payload_length <= len(response):
         msg_bytes = response[offset : offset + payload_length]
 
-        # Extract objectId from byte 3 of each embedded message
-        object_id = msg_bytes[3] if len(msg_bytes) > 3 else 0
+        # objectId is 16-bit big-endian (bytes 2-3 of each embedded message)
+        object_id = (msg_bytes[2] << 8) | msg_bytes[3] if len(msg_bytes) > 3 else 0
 
         messages.append(
             {"template": expected_template, "bytes": msg_bytes, "objectId": object_id}
